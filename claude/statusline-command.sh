@@ -4,6 +4,11 @@ set -u
 
 input=$(cat)
 
+# Claude Code passes the current terminal width to the script on each render.
+terminal_columns=${COLUMNS:-80}
+[[ "$terminal_columns" =~ ^[1-9][0-9]{0,4}$ ]] || terminal_columns=80
+status_width=$((terminal_columns - 4))
+
 # Persist the stdin snapshot per session. Multiple Claude Code sessions run
 # concurrently (e.g. a GLM-proxy session alongside Opus sessions in another
 # project); writing all of them to one shared file made each session's
@@ -93,7 +98,7 @@ get_git_info() {
   if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then
     dirty="*"
   fi
-  printf " %s(%s%s)%s" "$C_GIT" "$branch" "$dirty" "$C_RESET"
+  printf '(%s%s)' "$branch" "$dirty"
 }
 
 is_stale() {
@@ -282,8 +287,6 @@ ctx_color() {
   else printf "%s" "$C_GREEN"; fi
 }
 
-# Line 1: model | ctx% | path (main*) + decorations
-short_path=$(shorten_path "$cwd")
 model_short=$(short_model "${model:-Claude}")
 # When pointed at a local translator/gateway (xclaude / anthropic-local-proxy /
 # kiro-gateway), Claude Code still reports its internal model id in stdin, not
@@ -369,14 +372,133 @@ else
 fi
 sep="${C_DIM}|${C_RESET}"
 
-line1="${C_BOLD_WHITE}${model_short}${C_RESET}"
-if [ -n "$ctx" ]; then
-  line1="$line1 $sep ${C_BLUE}ctx ${ctx}%${C_RESET}"
-fi
-line1="$line1 $sep ${C_PATH}${short_path}${C_RESET}$(get_git_info)"
-[ -n "$agent" ] && line1="$line1 ${C_MAGENTA}[agent:$agent]${C_RESET}"
-[ -n "$vim_mode" ] && line1="$line1 ${C_ACCENT}[$vim_mode]${C_RESET}"
-[ -n "$output_style" ] && [ "$output_style" != "default" ] && line1="$line1 ${C_GREEN}[$output_style]${C_RESET}"
+# UTF-8 byte length is a conservative bound for display width.
+fits_width() {
+  local LC_ALL=C
+  [ "${#1}" -le "$2" ]
+}
+
+compact_today() {
+  local header="$1" cost="" tokens="" amount="" summary="" with_tokens=""
+  [ -f "$DAILY_CACHE" ] || return
+  IFS=$'\t' read -r cost tokens < <(jq -r '
+    .daily[-1] | select(.totalCost != null)
+    | [.totalCost, ((.cacheReadTokens // 0) + (.cacheCreationTokens // 0)
+                   + (.inputTokens // 0) + (.outputTokens // 0))] | @tsv
+  ' "$DAILY_CACHE" 2>/dev/null)
+  [ -n "$cost" ] || return
+
+  amount=$(printf '$%.2f' "$cost")
+  summary="Today $amount"
+  with_tokens="$summary ($(human_num "$tokens") tok)"
+  if fits_width "$header | $with_tokens" "$status_width"; then
+    printf '%s' "$with_tokens"
+  elif fits_width "$header | $summary" "$status_width"; then
+    printf '%s' "$summary"
+  elif fits_width "$header | $amount" "$status_width"; then
+    printf '%s' "$amount"
+  fi
+}
+
+render_compact_details() {
+  local project="${cwd%/}" branch="" location=""
+  local plain="" row=""
+  project="${project##*/}"
+  [ "$cwd" = / ] && project=/
+  if [ -n "$cwd" ]; then
+    branch=$(cd -- "$cwd" 2>/dev/null && get_git_info)
+  fi
+
+  if [ -n "$extra_suffix" ] && fits_width 'Extra usage' "$status_width"; then
+    plain='Extra usage'
+    row="${C_HOTPINK}${plain}${C_RESET}"
+  fi
+
+  location="${project}${project:+${branch:+ }}${branch}"
+  if ! fits_width "${plain:+$plain | }$location" "$status_width"; then
+    location="$project"
+    if ! fits_width "${plain:+$plain | }$location" "$status_width"; then
+      location="$branch"
+    fi
+  fi
+  if [ -n "$location" ] && fits_width "${plain:+$plain | }$location" "$status_width"; then
+    row="${row:+$row $sep }${C_PATH}${location}${C_RESET}"
+  fi
+  [ -n "$row" ] && printf '%s\n' "$row"
+}
+
+render_compact() {
+  local model_name="$model_short" model_budget=$status_width
+  local context="" header="" header_text="" today="" session="" weekly=""
+  local session_reset="" weekly_reset="" rate_text=""
+  local session_color="$C_YELLOW" weekly_color="$C_GREEN"
+  if [ -n "$ctx" ] && [ "${#ctx}" -lt "$status_width" ]; then
+    context="ctx ${ctx}%"
+    [ "${#context}" -le "$status_width" ] || context="${ctx}%"
+    model_budget=$((status_width - ${#context} - 3))  # spaces and separator
+  fi
+
+  if [ "$model_budget" -gt 0 ]; then
+    if ! fits_width "$model_name" "$model_budget"; then
+      # Proxy models use provider/model. Drop the provider before shortening.
+      model_name="${model_name##*/}"
+    fi
+    if ! fits_width "$model_name" "$model_budget"; then
+      while ! fits_width "$model_name" "$((model_budget - 1))"; do
+        model_name="${model_name%?}"
+      done
+      model_name="${model_name}~"
+    fi
+    header="${C_BOLD_WHITE}${model_name}${C_RESET}"
+    header_text="$model_name"
+  fi
+  if [ -n "$context" ]; then
+    header="${header:+$header $sep }${C_BLUE}${context}${C_RESET}"
+    header_text="${header_text:+$header_text | }$context"
+  fi
+  if [ -n "$header" ]; then
+    today=$(compact_today "$header_text")
+    printf '%s%s\n' "$header" "${today:+ $sep ${C_ACCENT}${today}${C_RESET}}"
+  fi
+
+  if [ -n "$s_util" ]; then
+    session=$(printf '5h %.0f%%' "$s_util")
+    session_reset=$(fmt_reset "$s_reset_epoch")
+    [ "${s_util%.*}" -ge 80 ] && session_color="$C_RED"
+  fi
+  if [ -n "$w_util" ]; then
+    weekly=$(printf '7d %.0f%%' "$w_util")
+    weekly_reset=$(fmt_reset "$w_reset_epoch")
+    [ "${w_util%.*}" -ge 80 ] && weekly_color="$C_RED"
+  fi
+
+  rate_text="$session${session:+${weekly:+ | }}$weekly"
+  if fits_width "$rate_text" "$status_width"; then
+    if [ -n "$session_reset" ] && fits_width "$rate_text ($session_reset)" "$status_width"; then
+      session+=" ($session_reset)"
+      rate_text="$session${session:+${weekly:+ | }}$weekly"
+    fi
+    if [ -n "$weekly_reset" ] && fits_width "$rate_text ($weekly_reset)" "$status_width"; then
+      weekly+=" ($weekly_reset)"
+    fi
+    if [ -n "$session$weekly" ]; then
+      printf '%s%s%s\n' "${session:+$session_color$session$C_RESET}" \
+        "${session:+${weekly:+ $sep }}" "${weekly:+$weekly_color$weekly$C_RESET}"
+    fi
+  else
+    local rate_rows=0
+    if [ -n "$session" ] && fits_width "$session" "$status_width"; then
+      printf '%s%s%s\n' "$session_color" "$session" "$C_RESET"
+      rate_rows=$((rate_rows + 1))
+    fi
+    if [ -n "$weekly" ] && fits_width "$weekly" "$status_width"; then
+      printf '%s%s%s\n' "$weekly_color" "$weekly" "$C_RESET"
+      rate_rows=$((rate_rows + 1))
+    fi
+    [ "$rate_rows" -eq 2 ] && return
+  fi
+  render_compact_details
+}
 
 # Render the session/weekly rate-limit rows. Data source is resolved upstream
 # (stdin .rate_limits > cached OAuth response). Each argument may be empty.
@@ -511,16 +633,40 @@ if [ "$_limit_hit" = "1" ] && [ -f "$LIMITS_CACHE" ]; then
   fi
 fi
 
+if [ "$terminal_columns" -lt 80 ]; then
+  render_compact
+  exit 0
+fi
+
+line1="${C_BOLD_WHITE}${model_short}${C_RESET}"
+if [ -n "$ctx" ]; then
+  line1="$line1 $sep ${C_BLUE}ctx ${ctx}%${C_RESET}"
+fi
+git_info=$(get_git_info)
+line1="$line1 $sep ${C_PATH}$(shorten_path "$cwd")${C_RESET}${git_info:+ $C_GIT$git_info$C_RESET}"
+[ -n "$agent" ] && line1="$line1 ${C_MAGENTA}[agent:$agent]${C_RESET}"
+[ -n "$vim_mode" ] && line1="$line1 ${C_ACCENT}[$vim_mode]${C_RESET}"
+[ -n "$output_style" ] && [ "$output_style" != "default" ] && line1="$line1 ${C_GREEN}[$output_style]${C_RESET}"
+
 limits_block=$(build_limits_block "$s_util" "$s_reset_epoch" "$w_util" "$w_reset_epoch" "$extra_suffix")
 daily_block=$(build_daily_block)
 
-printf "%s\n" "$line1"
-[ -n "$limits_block" ] && printf "%s\n" "$limits_block"
+wide_status="$line1"
+[ -n "$limits_block" ] && wide_status+=$'\n'"$limits_block"
 if [ -n "$limits_block" ] && [ -n "$daily_block" ]; then
-  printf "  %s────────────────────────────────────────────────────%s\n" "$C_MUTED" "$C_RESET"
+  wide_status+=$'\n'"  ${C_MUTED}────────────────────────────────────────────────────${C_RESET}"
 fi
-[ -n "$daily_block" ] && printf "%s\n" "$daily_block"
+[ -n "$daily_block" ] && wide_status+=$'\n'"$daily_block"
 
-# Always exit clean — a trailing falsy test (e.g. empty daily_block) would
-# otherwise propagate exit code 1, which makes Claude Code drop the statusline.
+# Ignore ANSI colors and count the bar and divider glyphs as one cell each.
+visible_status=$(printf '%s\n' "$wide_status" | sed -E $'s/\033\\[[0-9;]*m//g')
+visible_status=${visible_status//[●·─]/-}
+while IFS= read -r row; do
+  if ! fits_width "$row" "$status_width"; then
+    render_compact
+    exit 0
+  fi
+done <<< "$visible_status"
+
+printf '%s\n' "$wide_status"
 exit 0
