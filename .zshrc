@@ -16,6 +16,12 @@ export LANG="en_US.UTF-8"
 export LC_ALL="en_US.UTF-8"
 export LC_CTYPE="en_US.UTF-8"
 
+# Completion dirs must be set before oh-my-zsh, which runs compinit itself.
+# ~/.zprofile adds the OrbStack dir in login shells only; adding it here too
+# keeps fpath identical, so login/non-login shells share one completion dump.
+typeset -U fpath
+fpath+=(~/.orbstack/shell/completions/zsh ~/.zfunc)
+
 # Load oh-my-zsh
 source $HOME/.oh-my-zsh/oh-my-zsh.sh
 
@@ -205,10 +211,6 @@ function make() {
 # ============================================================================
 # Shell Completion
 # ============================================================================
-
-# Custom completion functions
-fpath+=~/.zfunc
-autoload -Uz compinit && compinit
 
 # SSH hosts autocompletion - only use hosts from config files
 zstyle ':completion:*:(ssh|scp|sftp):*' hosts off
