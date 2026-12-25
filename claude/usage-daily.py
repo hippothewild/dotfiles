@@ -187,7 +187,9 @@ def main():
     days = {day["period"]: day for day in json.loads(run.stdout)["daily"]}
     old = {period: day for period, day in previous.items() if period < first.isoformat()}
     merged = {**old, **days}
-    json.dump({"daily": [merged[period] for period in sorted(merged)]}, sys.stdout)
+    # The status line reads the age of the result from here.
+    result = {"at": int(time.time()), "daily": [merged[period] for period in sorted(merged)]}
+    json.dump(result, sys.stdout)
 
 
 main()

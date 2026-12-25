@@ -2,7 +2,11 @@
 
 set -u
 
-input=$(cat)
+# Every running session renders this about once a second, and an endpoint scanner
+# checks each program that starts. So the common path starts only one jq and one
+# git: helpers return their text in REPLY instead of running in a subshell.
+
+IFS= read -r -d '' input
 
 # Claude Code passes the current terminal width to the script on each render.
 terminal_columns=${COLUMNS:-80}
@@ -16,38 +20,92 @@ status_width=$((terminal_columns - 4))
 # between different sessions' ctx values (e.g. 55% <-> 36%). Keying by
 # session_id gives each session its own file. A `claude-code-session.json`
 # symlink points at the most-recent one for any legacy consumer.
-_session_id=$(printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null)
-_session_file="/tmp/claude-code-session-${_session_id:-default}.json"
-echo "$input" > "$_session_file" 2>/dev/null
-ln -sfn "$_session_file" /tmp/claude-code-session.json 2>/dev/null
-
-# Parse all stdin fields in a single jq call. `read` collapses consecutive
-# whitespace in IFS, so we use \x1f (unit separator) to keep empty fields
-# distinct. Rate-limit and context fields were added by Claude Code v2.1.6+ —
-# when present they let us skip the OAuth usage endpoint and transcript
+# Parse the input and both caches in a single jq call. `read` collapses
+# consecutive whitespace in IFS, so we use \x1f (unit separator) to keep empty
+# fields distinct. Rate-limit and context fields were added by Claude Code
+# v2.1.6+ — when present they let us skip the OAuth usage endpoint and transcript
 # parsing entirely.
-IFS=$'\x1f' read -r \
-  cwd model model_id output_style agent vim_mode transcript_path \
-  ctx_pct \
-  s_util s_reset_epoch w_util w_reset_epoch \
-  _ < <(
-  echo "$input" | jq -j '
-    [
-      (.workspace.current_dir // .cwd // ""),
-      (.model.display_name // ""),
-      (.model.id // ""),
-      (.output_style.name // ""),
-      (.agent.name // ""),
-      (.vim.mode // ""),
-      (.transcript_path // ""),
-      (.context_window.used_percentage // ""),
-      (.rate_limits.five_hour.used_percentage // ""),
-      (.rate_limits.five_hour.resets_at // ""),
-      (.rate_limits.seven_day.used_percentage // ""),
-      (.rate_limits.seven_day.resets_at // ""),
-      "."
-    ] | join("\u001f")'
-)
+#
+# Token split used for the daily rows:
+#   cache  = cacheReadTokens              (reused from prompt cache)
+#   input  = inputTokens + cacheCreationTokens  (new input that hit the model)
+#   output = outputTokens
+CACHE_DIR="${TMPDIR:-/tmp}"
+LIMITS_CACHE="$CACHE_DIR/claude-limits-cache.json"
+DAILY_CACHE="$CACHE_DIR/claude-daily-cache.json"
+
+read_fields() {
+  IFS=$'\x1f' read -r \
+    _session_id cwd model model_id output_style agent vim_mode transcript_path \
+    ctx_pct \
+    s_util s_reset_epoch w_util w_reset_epoch \
+    now daily_at t_known t_cost t_cache t_in t_out w_cost w_cache w_in w_out \
+    limits_at l_s_util l_s_reset l_w_util l_w_reset \
+    extra_enabled extra_used extra_limit \
+    _ < <(
+    jq -j --slurpfile daily "$1" --slurpfile limits "$2" '
+      def sum(f): map(f // 0) | add // 0;
+      def fresh: (.inputTokens // 0) + (.cacheCreationTokens // 0);
+      ($daily[0].daily // []) as $days
+      | ($days[-1:]) as $today
+      | ($days[-7:]) as $week
+      | ($limits[0] // {}) as $l
+      | [
+          (.session_id // ""),
+          (.workspace.current_dir // .cwd // ""),
+          (.model.display_name // ""),
+          (.model.id // ""),
+          (.output_style.name // ""),
+          (.agent.name // ""),
+          (.vim.mode // ""),
+          (.transcript_path // ""),
+          (.context_window.used_percentage // ""),
+          (.rate_limits.five_hour.used_percentage // ""),
+          (.rate_limits.five_hour.resets_at // ""),
+          (.rate_limits.seven_day.used_percentage // ""),
+          (.rate_limits.seven_day.resets_at // ""),
+          (now | floor),
+          ($daily[0].at // 0),
+          (if $today[0].totalCost then 1 else "" end),
+          ($today | sum(.totalCost)),
+          ($today | sum(.cacheReadTokens)),
+          ($today | sum(fresh)),
+          ($today | sum(.outputTokens)),
+          ($week | sum(.totalCost)),
+          ($week | sum(.cacheReadTokens)),
+          ($week | sum(fresh)),
+          ($week | sum(.outputTokens)),
+          ($l.fetched_at // 0),
+          ($l.session.utilization // ""),
+          ($l.session.resets_at // ""),
+          ($l.weekly.utilization // ""),
+          ($l.weekly.resets_at // ""),
+          ($l.extra.is_enabled // false),
+          ($l.extra.used_credits // ""),
+          ($l.extra.monthly_limit // ""),
+          "."
+        ] | map(tostring) | join("\u001f")' <<< "$input" 2>/dev/null
+  )
+}
+_daily="$DAILY_CACHE" _limits="$LIMITS_CACHE"
+[ -f "$_daily" ] || _daily=/dev/null
+[ -f "$_limits" ] || _limits=/dev/null
+read_fields "$_daily" "$_limits"
+# A damaged cache must not take the rest down with it.
+if [ -z "$now" ]; then
+  read_fields "$_daily" /dev/null
+  if [ -z "$now" ]; then
+    _daily=/dev/null
+    read_fields /dev/null "$_limits"
+    [ -n "$now" ] || read_fields /dev/null /dev/null
+  fi
+fi
+now=${now:-0}
+
+_session_file="/tmp/claude-code-session-${_session_id:-default}.json"
+printf '%s' "$input" > "$_session_file" 2>/dev/null
+[ /tmp/claude-code-session.json -ef "$_session_file" ] ||
+  ln -sfn "$_session_file" /tmp/claude-code-session.json 2>/dev/null
 
 # Colors (256-color). DIM is readable on dark terminals unlike bright-black (90).
 C_RESET=$'\033[0m'
@@ -65,9 +123,6 @@ C_BOLD_WHITE=$'\033[1;38;5;255m'  # bright white + bold — model name
 C_BLUE=$'\033[38;2;161;178;188m'      # dusty teal-blue — context indicator (matches git)
 C_HOTPINK=$'\033[1;38;5;198m'     # bold hot pink — extra-usage warning
 
-CACHE_DIR="${TMPDIR:-/tmp}"
-LIMITS_CACHE="$CACHE_DIR/claude-limits-cache.json"
-DAILY_CACHE="$CACHE_DIR/claude-daily-cache.json"
 LIMITS_TTL=120    # 2 min — rate-limit data changes fast while working
 DAILY_TTL=300     # 5 min — daily aggregates change slowly
 
@@ -84,30 +139,36 @@ shorten_path() {
         result="$result/${parts[$i]:0:1}"
       fi
     done
-    echo "$result"
+    REPLY="$result"
   else
-    echo "$path"
+    REPLY="$path"
   fi
 }
 
+# Branch and dirty mark of the repository around a directory. HEAD is read as a
+# file, so only the comparison with the working tree needs git.
 get_git_info() {
-  git rev-parse --git-dir >/dev/null 2>&1 || return
-  local branch dirty=""
-  branch=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)
-  [ -z "$branch" ] && return
-  if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then
-    dirty="*"
+  local dir="${1%/}" gitdir="" head="" branch dirty=""
+  REPLY=""
+  while [ -n "$dir" ] && [ ! -e "$dir/.git" ]; do dir="${dir%/*}"; done
+  [ -n "$dir" ] || return
+  gitdir="$dir/.git"
+  if [ -f "$gitdir" ]; then
+    read -r gitdir < "$gitdir"
+    gitdir="${gitdir#gitdir: }"
+    [[ "$gitdir" == /* ]] || gitdir="$dir/$gitdir"
   fi
-  printf '(%s%s)' "$branch" "$dirty"
-}
-
-is_stale() {
-  local file="$1" ttl="$2"
-  [ ! -f "$file" ] && return 0
-  local mtime now
-  mtime=$(stat -f %m "$file" 2>/dev/null || echo 0)
-  now=$(date +%s)
-  [ $((now - mtime)) -gt "$ttl" ]
+  [ -r "$gitdir/HEAD" ] && read -r head < "$gitdir/HEAD"
+  if [[ "$head" == "ref: refs/heads/"* && "$head" != *"/.invalid" ]]; then
+    branch="${head#ref: refs/heads/}"
+  else
+    branch=$(git -C "$1" symbolic-ref --short HEAD 2>/dev/null || git -C "$1" rev-parse --short HEAD 2>/dev/null)
+  fi
+  [ -z "$branch" ] && return
+  # Compares staged and unstaged changes at once. 1 means there are some.
+  git -C "$1" diff --quiet HEAD >/dev/null 2>&1
+  [ $? -eq 1 ] && dirty="*"
+  REPLY="($branch$dirty)"
 }
 
 # mkdir-based non-blocking lock (portable on macOS, unlike flock).
@@ -190,10 +251,10 @@ _limit_hit=0
 [ -n "$s_util" ] && [ "${s_util%.*}" -ge 100 ] && _limit_hit=1
 [ -n "$w_util" ] && [ "${w_util%.*}" -ge 100 ] && _limit_hit=1
 if { [ -z "$s_util" ] && [ -z "$w_util" ]; } || [ "$_limit_hit" = "1" ]; then
-  is_stale "$LIMITS_CACHE" "$LIMITS_TTL" && \
+  [ $((now - limits_at)) -gt "$LIMITS_TTL" ] && \
     (refresh_limits >/dev/null 2>&1 &) >/dev/null 2>&1
 fi
-if is_stale "$DAILY_CACHE" "$DAILY_TTL"; then
+if [ $((now - daily_at)) -gt "$DAILY_TTL" ]; then
   (refresh_daily >/dev/null 2>&1 &) >/dev/null 2>&1
 fi
 
@@ -202,8 +263,9 @@ fi
 #   - Epoch seconds integer (stdin .rate_limits path)
 fmt_reset() {
   local v="$1"
-  [ -z "$v" ] || [ "$v" = "null" ] && { echo ""; return; }
-  local ts now diff d h m
+  REPLY=""
+  [ -z "$v" ] || [ "$v" = "null" ] && return
+  local ts diff d h m
   if [[ "$v" =~ ^[0-9]+$ ]]; then
     ts="$v"
   else
@@ -211,17 +273,16 @@ fmt_reset() {
     local iso_trim="${v%%.*}"
     iso_trim="${iso_trim%%+*}"
     iso_trim="${iso_trim%Z}"
-    ts=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$iso_trim" +%s 2>/dev/null) || { echo ""; return; }
+    ts=$(date -j -u -f "%Y-%m-%dT%H:%M:%S" "$iso_trim" +%s 2>/dev/null) || return
   fi
-  now=$(date +%s)
   diff=$((ts - now))
-  [ $diff -le 0 ] && { echo "<1m"; return; }
+  [ $diff -le 0 ] && { REPLY="<1m"; return; }
   d=$((diff / 86400))
   h=$(((diff % 86400) / 3600))
   m=$(((diff % 3600) / 60))
-  if [ $d -gt 0 ]; then echo "${d}d ${h}h"
-  elif [ $h -gt 0 ]; then echo "${h}h ${m}m"
-  else echo "${m}m"; fi
+  if [ $d -gt 0 ]; then REPLY="${d}d ${h}h"
+  elif [ $h -gt 0 ]; then REPLY="${h}h ${m}m"
+  else REPLY="${m}m"; fi
 }
 
 # 10-dot progress bar. Arg 2 is the ANSI color sequence to use for filled dots.
@@ -240,7 +301,7 @@ progress_bar() {
       out="${out}${C_MUTED}·${C_RESET}"
     fi
   done
-  printf "%s" "$out"
+  REPLY="$out"
 }
 
 # Pick ANSI color sequence for a utilization percentage.
@@ -258,7 +319,7 @@ short_model() {
   local m="$1"
   m="${m// (1M context)/ (1M)}"
   m="${m// (200k context)/ (200k)}"
-  echo "$m"
+  REPLY="$m"
 }
 
 # Compute context% when stdin didn't provide it (older Claude Code versions).
@@ -288,7 +349,8 @@ ctx_color() {
   else printf "%s" "$C_GREEN"; fi
 }
 
-model_short=$(short_model "${model:-Claude}")
+short_model "${model:-Claude}"
+model_short="$REPLY"
 # When pointed at a local translator/gateway (xclaude / anthropic-local-proxy /
 # kiro-gateway), Claude Code still reports its internal model id in stdin, not
 # the upstream model actually served. xclaude writes the real upstream model
@@ -380,24 +442,21 @@ fits_width() {
 }
 
 compact_today() {
-  local header="$1" cost="" tokens="" amount="" summary="" with_tokens=""
-  [ -f "$DAILY_CACHE" ] || return
-  IFS=$'\t' read -r cost tokens < <(jq -r '
-    .daily[-1] | select(.totalCost != null)
-    | [.totalCost, ((.cacheReadTokens // 0) + (.cacheCreationTokens // 0)
-                   + (.inputTokens // 0) + (.outputTokens // 0))] | @tsv
-  ' "$DAILY_CACHE" 2>/dev/null)
-  [ -n "$cost" ] || return
+  local header="$1" amount="" summary="" with_tokens=""
+  REPLY=""
+  [ -n "$t_known" ] || return
 
-  amount=$(printf '$%.2f' "$cost")
+  printf -v amount '$%.2f' "$t_cost"
   summary="Today $amount"
-  with_tokens="$summary ($(human_num "$tokens") tok)"
+  human_num "$((t_cache + t_in + t_out))"
+  with_tokens="$summary ($REPLY tok)"
+  REPLY=""
   if fits_width "$header | $with_tokens" "$status_width"; then
-    printf '%s' "$with_tokens"
+    REPLY="$with_tokens"
   elif fits_width "$header | $summary" "$status_width"; then
-    printf '%s' "$summary"
+    REPLY="$summary"
   elif fits_width "$header | $amount" "$status_width"; then
-    printf '%s' "$amount"
+    REPLY="$amount"
   fi
 }
 
@@ -407,7 +466,8 @@ render_compact_details() {
   project="${project##*/}"
   [ "$cwd" = / ] && project=/
   if [ -n "$cwd" ]; then
-    branch=$(cd -- "$cwd" 2>/dev/null && get_git_info)
+    get_git_info "$cwd"
+    branch="$REPLY"
   fi
 
   if [ -n "$extra_suffix" ] && fits_width 'Extra usage' "$status_width"; then
@@ -458,18 +518,21 @@ render_compact() {
     header_text="${header_text:+$header_text | }$context"
   fi
   if [ -n "$header" ]; then
-    today=$(compact_today "$header_text")
+    compact_today "$header_text"
+    today="$REPLY"
     printf '%s%s\n' "$header" "${today:+ $sep ${C_ACCENT}${today}${C_RESET}}"
   fi
 
   if [ -n "$s_util" ]; then
-    session=$(printf '5h %.0f%%' "$s_util")
-    session_reset=$(fmt_reset "$s_reset_epoch")
+    printf -v session '5h %.0f%%' "$s_util"
+    fmt_reset "$s_reset_epoch"
+    session_reset="$REPLY"
     [ "${s_util%.*}" -ge 80 ] && session_color="$C_RED"
   fi
   if [ -n "$w_util" ]; then
-    weekly=$(printf '7d %.0f%%' "$w_util")
-    weekly_reset=$(fmt_reset "$w_reset_epoch")
+    printf -v weekly '7d %.0f%%' "$w_util"
+    fmt_reset "$w_reset_epoch"
+    weekly_reset="$REPLY"
     [ "${w_util%.*}" -ge 80 ] && weekly_color="$C_RED"
   fi
 
@@ -511,6 +574,7 @@ render_compact() {
 #                    actually drawing from extra credits).
 build_limits_block() {
   local su="$1" sr="$2" wu="$3" wr="$4" extra="${5:-}"
+  REPLY=""
   [ -z "$su$wu" ] && return
 
   local rows=""
@@ -520,95 +584,63 @@ build_limits_block() {
     local pct_int color bar left reset_str line
     pct_int=${util%.*}
     if [ "$pct_int" -ge 80 ]; then color="$C_RED"; else color="$base_color"; fi
-    bar=$(progress_bar "$util" "$color")
-    left=$(printf "%.0f" "$util")
-    reset_str=$(fmt_reset "$resets")
-    line=$(printf "  %s%s%s %s %s%3s%%%s" \
-      "$C_DIM" "$label" "$C_RESET" "$bar" "$color" "$left" "$C_RESET")
+    progress_bar "$util" "$color"
+    bar="$REPLY"
+    printf -v left "%.0f" "$util"
+    fmt_reset "$resets"
+    reset_str="$REPLY"
+    printf -v line "  %s%s%s %s %s%3s%%%s" \
+      "$C_DIM" "$label" "$C_RESET" "$bar" "$color" "$left" "$C_RESET"
     [ -n "$reset_str" ] && line="$line ${C_DIM}| Resets in $reset_str${C_RESET}"
     [ -n "$extra" ] && [ "$pct_int" -ge 100 ] && line="$line $extra"
     rows="${rows}${line}"$'\n'
   }
   _render_row "$su" "$sr" "Session" "$C_YELLOW"
   _render_row "$wu" "$wr" "Weekly " "$C_GREEN"
-  printf "%s" "$rows"
-}
-
-# Read rate-limit values from the cached OAuth response. Used as fallback when
-# stdin doesn't carry .rate_limits (older Claude Code versions).
-read_limits_cache() {
-  [ ! -f "$LIMITS_CACHE" ] && return
-  jq -j '
-    [
-      (.session.utilization // ""),
-      (.session.resets_at   // ""),
-      (.weekly.utilization  // ""),
-      (.weekly.resets_at    // ""),
-      "."
-    ] | join("\u001f")' "$LIMITS_CACHE" 2>/dev/null
+  REPLY="${rows%$'\n'}"
 }
 
 # Line 6+: daily summary (today / last 7d)
-# Token split used across all rows:
-#   cache  = cacheReadTokens              (reused from prompt cache)
-#   input  = inputTokens + cacheCreationTokens  (new input that hit the model)
-#   output = outputTokens
 # Display: "$593.25 | 698.3M tok (658.0M/39.6M/617.5K)"
 build_daily_block() {
-  [ ! -f "$DAILY_CACHE" ] && return
+  REPLY=""
+  [ "$_daily" = /dev/null ] && return
 
-  # Single jq: today's totals + last-7d aggregates in one 8-field record.
-  local t_cost t_cache t_in t_out w_cost w_cache w_in w_out _
-  IFS=$'\x1f' read -r t_cost t_cache t_in t_out w_cost w_cache w_in w_out _ < <(
-    jq -j '
-      (.daily[-1] // null) as $today
-      | (.daily[-7:]) as $week
-      | [
-          ($today.totalCost // 0),
-          ($today.cacheReadTokens // 0),
-          (($today.inputTokens // 0) + ($today.cacheCreationTokens // 0)),
-          ($today.outputTokens // 0),
-          ([$week[] | .totalCost]           | add // 0),
-          ([$week[] | .cacheReadTokens]     | add // 0),
-          ([$week[] | ((.inputTokens // 0) + (.cacheCreationTokens // 0))] | add // 0),
-          ([$week[] | .outputTokens]        | add // 0),
-          "."
-        ] | map(tostring) | join("\u001f")
-    ' "$DAILY_CACHE" 2>/dev/null
-  )
-
+  local rows=""
   _render_daily_row() {
-    local label="$1" cost="$2" cache_t="$3" in_t="$4" out_t="$5"
-    [ -z "$cost" ] && return
-    local total_t cost_str
-    total_t=$((cache_t + in_t + out_t))
-    cost_str=$(printf "\$%.2f" "$cost")
-    printf "  %s%-10s%s%s%22s%s %s| %s tok (%s/%s/%s)%s\n" \
+    local label="$1" cost="$2" row cost_str total cache_t in_t out_t
+    human_num "$(($3 + $4 + $5))"; total="$REPLY"
+    human_num "$3"; cache_t="$REPLY"
+    human_num "$4"; in_t="$REPLY"
+    human_num "$5"; out_t="$REPLY"
+    printf -v cost_str "\$%.2f" "$cost"
+    printf -v row "  %s%-10s%s%s%22s%s %s| %s tok (%s/%s/%s)%s" \
       "$C_DIM" "$label" "$C_RESET" \
       "$C_LABEL" "$cost_str" "$C_RESET" \
-      "$C_DIM" "$(human_num "$total_t")" \
-      "$(human_num "$cache_t")" "$(human_num "$in_t")" "$(human_num "$out_t")" \
-      "$C_RESET"
+      "$C_DIM" "$total" "$cache_t" "$in_t" "$out_t" "$C_RESET"
+    rows="${rows:+$rows$'\n'}$row"
   }
   _render_daily_row "Today"   "$t_cost" "$t_cache" "$t_in" "$t_out"
   _render_daily_row "Last 7d" "$w_cost" "$w_cache" "$w_in" "$w_out"
+  REPLY="$rows"
 }
 
 human_num() {
   local n="$1"
-  [ -z "$n" ] && { echo "0"; return; }
+  [ -z "$n" ] && { REPLY=0; return; }
   # Pure-bash: avoid forking awk per call. printf handles one-decimal rounding.
-  if   [ "$n" -ge 1000000000 ]; then printf "%.1fB" "$(( (n * 10 + 500000000) / 1000000000 ))e-1"
-  elif [ "$n" -ge 1000000    ]; then printf "%.1fM" "$(( (n * 10 + 500000)    / 1000000    ))e-1"
-  elif [ "$n" -ge 1000       ]; then printf "%.1fK" "$(( (n * 10 + 500)       / 1000       ))e-1"
-  else printf "%d" "$n"; fi
+  if   [ "$n" -ge 1000000000 ]; then printf -v REPLY "%.1fB" "$(( (n * 10 + 500000000) / 1000000000 ))e-1"
+  elif [ "$n" -ge 1000000    ]; then printf -v REPLY "%.1fM" "$(( (n * 10 + 500000)    / 1000000    ))e-1"
+  elif [ "$n" -ge 1000       ]; then printf -v REPLY "%.1fK" "$(( (n * 10 + 500)       / 1000       ))e-1"
+  else printf -v REPLY "%d" "$n"; fi
 }
 
 # Resolve rate-limit source: stdin .rate_limits (v2.1.6+) > cached OAuth JSON.
 # When stdin already has the values we skip the API call entirely — still kick
 # the background refresher for the cache-fallback path on older versions.
 if [ -z "$s_util" ] && [ -z "$w_util" ]; then
-  IFS=$'\x1f' read -r s_util s_reset_epoch w_util w_reset_epoch _ < <(read_limits_cache)
+  s_util="$l_s_util" s_reset_epoch="$l_s_reset"
+  w_util="$l_w_util" w_reset_epoch="$l_w_reset"
 fi
 
 # If either bucket has hit 100%, pull extra_usage from the OAuth cache and
@@ -616,16 +648,6 @@ fi
 # rendered only on 100%+ rows by build_limits_block.
 extra_suffix=""
 if [ "$_limit_hit" = "1" ] && [ -f "$LIMITS_CACHE" ]; then
-  extra_enabled="" extra_used="" extra_limit=""
-  IFS=$'\x1f' read -r extra_enabled extra_used extra_limit _ < <(
-    jq -j '
-      [
-        (.extra.is_enabled // false | tostring),
-        (.extra.used_credits  // ""),
-        (.extra.monthly_limit // ""),
-        "."
-      ] | join("\u001f")' "$LIMITS_CACHE" 2>/dev/null
-  )
   if [ "$extra_enabled" = "true" ] && [ -n "$extra_used" ] && [ -n "$extra_limit" ]; then
     # API reports credits in cents (monthly_limit: 60000 = $600 on Max 20x).
     used_dollars=$(awk -v c="$extra_used"  'BEGIN{ printf "%.2f", c/100 }')
@@ -643,14 +665,18 @@ line1="${C_BOLD_WHITE}${model_short}${C_RESET}"
 if [ -n "$ctx" ]; then
   line1="$line1 $sep ${C_BLUE}ctx ${ctx}%${C_RESET}"
 fi
-git_info=$(get_git_info)
-line1="$line1 $sep ${C_PATH}$(shorten_path "$cwd")${C_RESET}${git_info:+ $C_GIT$git_info$C_RESET}"
+get_git_info "$PWD"
+git_info="$REPLY"
+shorten_path "$cwd"
+line1="$line1 $sep ${C_PATH}${REPLY}${C_RESET}${git_info:+ $C_GIT$git_info$C_RESET}"
 [ -n "$agent" ] && line1="$line1 ${C_MAGENTA}[agent:$agent]${C_RESET}"
 [ -n "$vim_mode" ] && line1="$line1 ${C_ACCENT}[$vim_mode]${C_RESET}"
 [ -n "$output_style" ] && [ "$output_style" != "default" ] && line1="$line1 ${C_GREEN}[$output_style]${C_RESET}"
 
-limits_block=$(build_limits_block "$s_util" "$s_reset_epoch" "$w_util" "$w_reset_epoch" "$extra_suffix")
-daily_block=$(build_daily_block)
+build_limits_block "$s_util" "$s_reset_epoch" "$w_util" "$w_reset_epoch" "$extra_suffix"
+limits_block="$REPLY"
+build_daily_block
+daily_block="$REPLY"
 
 wide_status="$line1"
 [ -n "$limits_block" ] && wide_status+=$'\n'"$limits_block"
@@ -660,7 +686,13 @@ fi
 [ -n "$daily_block" ] && wide_status+=$'\n'"$daily_block"
 
 # Ignore ANSI colors and count the bar and divider glyphs as one cell each.
-visible_status=$(printf '%s\n' "$wide_status" | sed -E $'s/\033\\[[0-9;]*m//g')
+visible_status="" _rest="$wide_status"
+while [[ "$_rest" == *$'\033['* ]]; do
+  visible_status+="${_rest%%$'\033['*}"
+  _rest="${_rest#*$'\033['}"
+  _rest="${_rest#*m}"
+done
+visible_status+="$_rest"
 visible_status=${visible_status//[●·─]/-}
 while IFS= read -r row; do
   if ! fits_width "$row" "$status_width"; then
