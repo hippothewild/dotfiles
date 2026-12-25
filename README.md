@@ -23,6 +23,15 @@ cd dotfiles
 | `wezterm.lua`          | WezTerm terminal configuration                             |
 | `vscode_settings.json` | VSCode settings                                            |
 | `claude/`              | Claude Code configuration                                  |
+| `codex/`               | Codex configuration, including Full access defaults         |
 | `migration/`           | Machine migration backup/restore scripts                   |
 
 When running the bootstrap script, dotfiles and editor configs are **symlinked** from this repository. Back up any existing configs before running on a machine with your own settings.
+
+`bootstrap` links `~/.codex/config.toml` to `codex/config.toml`, saving an existing
+regular file as `~/.codex/config.toml.backup`. The committed version leaves out private
+sections: trusted projects, internal MCP servers, OAuth clients and hook trust. Codex
+writes those into the same file on each machine, so review it before committing changes.
+It also contains machine-specific paths for MCP servers and ChatGPT plugins; review
+these when moving to a different home directory or app installation. Sign in to Codex
+separately on the new machine.

@@ -102,6 +102,13 @@ mkdir -p "$HOME"/.claude/skills
 chmod +x "$DOTFILE_DIR"/claude/skills/self-goal/scripts/set-goal.sh
 ln -nfs "$DOTFILE_DIR"/claude/skills/self-goal "$HOME"/.claude/skills/self-goal
 
+printmsg "*** Set Codex configurations ***"
+mkdir -p "$HOME"/.codex
+if [ -f "$HOME"/.codex/config.toml ] && [ ! -L "$HOME"/.codex/config.toml ]; then
+  cp "$HOME"/.codex/config.toml "$HOME"/.codex/config.toml.backup
+fi
+ln -nfs "$DOTFILE_DIR"/codex/config.toml "$HOME"/.codex/config.toml
+
 printmsg "*** Set cmux configurations ***"
 mkdir -p "$HOME"/.config/cmux
 if [ -f "$HOME"/.config/cmux/cmux.json ] && [ ! -L "$HOME"/.config/cmux/cmux.json ]; then
