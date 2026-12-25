@@ -9,7 +9,14 @@ export ZSH=$HOME/.oh-my-zsh
 DISABLE_AUTO_TITLE="true"
 
 # Plugins
-plugins=(fzf git kube-ps1 shrink-path wd)
+# (shrink-path, fzf and wd are loaded separately below)
+plugins=(git)
+
+# Skip the fpath ownership audit on every startup (single-user machine)
+ZSH_DISABLE_COMPFIX="true"
+
+# Only remind about updates: a question can't be answered while loading late
+zstyle ':omz:update' mode reminder
 
 # Locale
 export LANG="en_US.UTF-8"
@@ -20,28 +27,27 @@ export LC_CTYPE="en_US.UTF-8"
 # ~/.zprofile adds the OrbStack dir in login shells only; adding it here too
 # keeps fpath identical, so login/non-login shells share one completion dump.
 typeset -U fpath
-fpath+=(~/.orbstack/shell/completions/zsh ~/.zfunc)
+fpath+=(~/.orbstack/shell/completions/zsh ~/.zfunc $ZSH/plugins/wd)
 
-# Load oh-my-zsh
-source $HOME/.oh-my-zsh/oh-my-zsh.sh
+# What the first prompt needs. The rest of oh-my-zsh loads right after it is
+# drawn, see "Deferred Loading" at the end. zsh reads the history file as soon as
+# .zshrc is done, so the history settings can't wait.
+source $ZSH/lib/history.zsh
+source $ZSH/plugins/shrink-path/shrink-path.plugin.zsh
+autoload -Uz colors && colors
+setopt prompt_subst
+bindkey -e
+git_prompt_info() { :; }  # replaced by oh-my-zsh
 
 # ============================================================================
 # Custom Prompt Theme
 # ============================================================================
 
-function conditional_git_prompt() {
-  if git rev-parse --git-dir > /dev/null 2>&1 ; then
-    echo " $(_omz_git_prompt_info)"
-  fi
-}
-
+# The git segment runs in the background through oh-my-zsh's async prompt: the
+# prompt shows immediately and RPROMPT fills in when git finishes (git status
+# takes 300ms+ in big repos).
 PROMPT='%{$fg[yellow]%}$(shrink_path -l -t)%(?,,%{${fg_bold[white]}%} [%?]) %{$reset_color%}'
-RPROMPT='$(kube_ps1)$(conditional_git_prompt)'
-
-ZSH_THEME_GIT_PROMPT_PREFIX="%{$fg[blue]%}("
-ZSH_THEME_GIT_PROMPT_SUFFIX=")%{$reset_color%}"
-ZSH_THEME_GIT_PROMPT_DIRTY="%{$fg[red]%}*%{$reset_color%}"
-ZSH_THEME_GIT_PROMPT_CLEAN=""
+RPROMPT='$(git_prompt_info)'
 
 # ============================================================================
 # Homebrew
@@ -64,6 +70,43 @@ alias c='code'
 # Claude Code (skip permission prompts)
 alias cld='claude --dangerously-skip-permissions'
 alias clr='claude --resume'
+
+# Rex restore: after a Rex server/laptop restart the blocks come back with the
+# same REX_BLOCK. Rex resumes Claude by itself. For what it can't resume (Codex,
+# Claude with untrusted flags) claude/hooks/rex-agent-record.py leaves
+# ~/.local/state/rex-agents/<block>.json, used once from the first prompt.
+# Agent hooks keep those records current; `rex-save --dry-run` shows the state.
+alias rex-save="$HOME/dev/personal/dotfiles/claude/hooks/rex-agent-record.py sync"
+rex_resume_agent() {
+  add-zsh-hook -d precmd rex_resume_agent
+  local f=$HOME/.local/state/rex-agents/${REX_BLOCK#block:}.json
+  [[ -r $f ]] || return
+  local agent sid cwd
+  agent=$(/usr/bin/plutil -extract agent raw -o - "$f" 2>/dev/null) || agent=claude
+  sid=$(/usr/bin/plutil -extract session_id raw -o - "$f" 2>/dev/null) || return
+  cwd=$(/usr/bin/plutil -extract cwd raw -o - "$f" 2>/dev/null)
+  rm -f -- "$f"  # consume first so a crash can never loop
+  [[ -n $sid ]] || return
+  [[ -d $cwd ]] && builtin cd -- "$cwd"
+  print -P "%F{244}rex: resuming $agent session ${sid[1,8]}…%f"
+  if [[ $agent == codex ]]; then
+    codex resume "$sid"
+  else
+    claude --resume "$sid"
+  fi
+}
+# Codex has no SessionEnd hook: drop the record when codex exits on its own.
+# A shutdown ends it with a signal, and then the record has to survive.
+codex() {
+  command codex "$@"
+  local rc=$? f=$HOME/.local/state/rex-agents/${REX_BLOCK#block:}.json
+  (( rc == 0 )) && [[ $REX_BLOCK == block:* && -r $f ]] && grep -q '"agent": "codex"' "$f" && rm -f -- "$f"
+  return $rc
+}
+if [[ -o interactive && $REX_BLOCK == block:* && -z $CLAUDECODE ]]; then
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd rex_resume_agent
+fi
 
 # Codex Remote in cmux: bypass server-side hooks; keep client-side OSC alerts.
 # Workaround for https://github.com/manaflow-ai/cmux/issues/14853
@@ -113,7 +156,7 @@ fi
 
 # Golang
 export GOPATH=$HOME/dev/go
-export GOROOT="$(brew --prefix go)/libexec"
+export GOROOT="$HOMEBREW_PREFIX/opt/go/libexec"
 export PATH=$PATH:$GOROOT/bin:$GOPATH/bin
 
 # Java (OpenJDK)
@@ -126,11 +169,6 @@ export PATH="/opt/homebrew/opt/node@20/bin:$PATH"
 alias python='python3'
 alias pip='pip3'
 
-# Mise (runtime version manager) - https://github.com/jdx/mise
-if command -v mise &> /dev/null; then
-  eval "$(mise activate zsh)"
-fi
-
 # ============================================================================
 # Kubernetes
 # ============================================================================
@@ -138,7 +176,12 @@ fi
 # Kubeconfig - merge all config files from ~/.kube/configs (also written to
 # by support-toolkit's `kc` for clusters it manages, e.g. `kc -c capella`)
 if [ -d "$HOME/.kube/configs" ]; then
-  export KUBECONFIG=$(find "$HOME/.kube/configs" -iname '*.kubeconfig.yaml' -exec echo -n ":{}" \; | cut -c 2-)
+  # oN keeps directory order, which decides whose current-context wins
+  () {
+    setopt local_options extended_glob
+    local -a files=($HOME/.kube/configs/**/(#i)*.kubeconfig.yaml(NDoN))
+    export KUBECONFIG=${(j.:.)files}
+  }
 fi
 
 # Kubernetes aliases
@@ -150,9 +193,6 @@ alias kubetoken='kubectl -n kube-utils get secret -o json | jq ".items[] | selec
 # ============================================================================
 # Utilities
 # ============================================================================
-
-# Use eza instead of ls (modern ls replacement)
-alias ls='eza'
 
 # fzf configuration
 export FZF_DEFAULT_COMMAND='fd --type f'
@@ -170,9 +210,8 @@ if [ -f "$HOME/Downloads/google-cloud-sdk/completion.zsh.inc" ]; then
 fi
 
 # Nebius CLI
-if [ -f "$HOME/.nebius/path.zsh.inc" ]; then
-  source "$HOME/.nebius/path.zsh.inc"
-fi
+# (its path.zsh.inc only does this, but forks several processes)
+[[ -d $HOME/.nebius/bin ]] && export PATH="$HOME/.nebius/bin:$PATH"
 
 # ============================================================================
 # Node.js Version Managers
@@ -208,23 +247,105 @@ function make() {
   fi
 }
 
-# ============================================================================
-# Shell Completion
-# ============================================================================
-
-# SSH hosts autocompletion - only use hosts from config files
-zstyle ':completion:*:(ssh|scp|sftp):*' hosts off
-zstyle ':completion:*:(ssh|scp|sftp):*' users off
-zstyle ':completion:*:(ssh|scp|sftp):*' tag-order '!*'
-zstyle ':completion:*:(ssh|scp|sftp):argument-1:*' tag-order '!*'
-zstyle -e ':completion:*:(ssh|scp|sftp):*' hosts 'reply=()'
-zstyle -e ':completion:*:(ssh|scp|sftp):*' users 'reply=()'
-
-# Fast SSH completion from config files
-SSH_HOSTS=(${(f)"$(grep "^Host " ~/.ssh/config ~/.ssh/config.d/**/*.config 2>/dev/null | awk '{print $2}' | grep -v "*")"})
-_ssh_fast() { compadd -a SSH_HOSTS }
-compdef _ssh_fast ssh scp sftp
-
-# The next line updates PATH for Nebius CLI.
-if [ -f '/Users/jaychun/.nebius/path.zsh.inc' ]; then source '/Users/jaychun/.nebius/path.zsh.inc'; fi
 export PATH="$HOME/.local/bin:$PATH"
+
+# ============================================================================
+# Deferred Loading
+# ============================================================================
+
+# Everything slow. Runs inside a function, so variables need `typeset -g`.
+_zshrc_slow() {
+  source $HOME/.oh-my-zsh/oh-my-zsh.sh
+
+  # After oh-my-zsh, which sets its own defaults
+  ZSH_THEME_GIT_PROMPT_PREFIX="%{$fg[blue]%}("
+  ZSH_THEME_GIT_PROMPT_SUFFIX=")%{$reset_color%}"
+  ZSH_THEME_GIT_PROMPT_DIRTY="%{$fg[red]%}*%{$reset_color%}"
+  ZSH_THEME_GIT_PROMPT_CLEAN=""
+
+  # wd: loading the plugin runs wd.sh, so wait until it is actually used
+  wd() {
+    unfunction wd
+    source $ZSH/plugins/wd/wd.plugin.zsh
+    wd "$@"
+  }
+
+  # fzf key bindings/completion. The cache name holds the resolved Cellar path,
+  # so a brew upgrade regenerates it.
+  if (( $+commands[fzf] )); then
+    () {
+      local cache=$ZSH_CACHE_DIR/fzf-init${${commands[fzf]:A}//\//-}.zsh
+      if [[ ! -s $cache ]]; then
+        fzf --zsh >| $cache.$$ && mv -f $cache.$$ $cache
+      fi
+      source $cache
+    }
+  fi
+
+  # Mise (runtime version manager) - https://github.com/jdx/mise
+  if (( $+commands[mise] )); then
+    eval "$(mise activate zsh)"
+  fi
+
+  # Use eza instead of ls (modern ls replacement)
+  alias ls='eza'
+
+  # SSH hosts autocompletion - only use hosts from config files
+  zstyle ':completion:*:(ssh|scp|sftp):*' hosts off
+  zstyle ':completion:*:(ssh|scp|sftp):*' users off
+  zstyle ':completion:*:(ssh|scp|sftp):*' tag-order '!*'
+  zstyle ':completion:*:(ssh|scp|sftp):argument-1:*' tag-order '!*'
+  zstyle -e ':completion:*:(ssh|scp|sftp):*' hosts 'reply=()'
+  zstyle -e ':completion:*:(ssh|scp|sftp):*' users 'reply=()'
+
+  # Fast SSH completion from config files
+  _ssh_fast() {
+    local -a hosts
+    hosts=(${(f)"$(grep -h "^Host " ~/.ssh/config ~/.ssh/config.d/**/*.config(N) 2>/dev/null | awk '{print $2}' | grep -v "*")"})
+    compadd -a hosts
+  }
+  compdef _ssh_fast ssh scp sftp
+}
+
+# Runs once, from whichever comes first: zle going idle after drawing the first
+# prompt, or Enter/Tab typed before that (they need the aliases and completions).
+_zshrc_finish() {
+  zle -F $_zshrc_fd
+  exec {_zshrc_fd}<&-
+  zle -A .accept-line accept-line
+  zle -A .expand-or-complete expand-or-complete
+  local hook
+  local -a before=($precmd_functions)
+  _zshrc_slow
+  # These hooks missed the first prompt
+  for hook in ${precmd_functions:|before}; do
+    $hook
+  done
+  unset _zshrc_fd
+  unfunction _zshrc_slow _zshrc_finish _zshrc_idle
+}
+_zshrc_idle() {
+  _zshrc_finish
+  zle .reset-prompt
+  zle -R
+}
+_zshrc_accept_line() {
+  _zshrc_finish
+  zle accept-line
+}
+_zshrc_complete() {
+  _zshrc_finish
+  zle ${$(bindkey '^I')[2]}
+}
+
+# Load at once when there is no prompt to wait for (zsh -c, editors, scripts), or
+# when the first prompt starts an agent that should get the full environment.
+if [[ -o zle && -t 0 && -z $ZSH_EXECUTION_STRING && ! -r $HOME/.local/state/rex-agents/${REX_BLOCK#block:}.json ]]; then
+  exec {_zshrc_fd}</dev/null
+  zle -F $_zshrc_fd _zshrc_idle
+  zle -N accept-line _zshrc_accept_line
+  zle -N expand-or-complete _zshrc_complete
+else
+  _zshrc_slow
+  unfunction -m '_zshrc_*'
+fi

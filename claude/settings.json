@@ -60,6 +60,16 @@
             "command": "$HOME/dev/personal/dotfiles/claude/hooks/cmux-xclaude-status.sh"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/dev/personal/dotfiles/claude/hooks/rex-agent-record.py claude",
+            "timeout": 5,
+            "async": true
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -106,6 +116,17 @@
           {
             "type": "command",
             "command": "$HOME/dev/personal/dotfiles/claude/hooks/block-pkill-trailing-option.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/dev/personal/dotfiles/claude/hooks/rex-agent-record.py claude",
             "timeout": 5
           }
         ]
