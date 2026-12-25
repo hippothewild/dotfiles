@@ -173,8 +173,9 @@ refresh_daily() {
   # Release on any exit so a mid-refresh death can't leave a stale lock.
   trap 'release_lock "$lock"' RETURN
 
-  local json
-  json=$(bunx ccusage@latest daily --json 2>/dev/null)
+  local json script
+  script=$(readlink "${BASH_SOURCE[0]}" || echo "${BASH_SOURCE[0]}")
+  json=$(python3 "${script%/*}/usage-daily.py" "$DAILY_CACHE" 2>/dev/null)
   if [ -n "$json" ]; then
     echo "$json" > "$DAILY_CACHE.tmp" && mv "$DAILY_CACHE.tmp" "$DAILY_CACHE"
   fi
