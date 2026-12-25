@@ -320,14 +320,21 @@ def sync(dry_run, keep_gone=False):
         else:
             shown = screen(block)
             sid = best({s: score(p, shown) for s, p in sessions[cwd].items()})
+        known = old.get(block, {})
+        if not sid and known.get("agent") == i["agent"] and known.get("cwd") == cwd:
+            # The window may be scrolled up or covered by a menu. The hooks wrote
+            # this record for the agent that still runs here, so trust it.
+            keep.add(block)
+            print(f"=  {name}  {i['agent']} {known.get('session_id')} in {cwd} (from its record, screen unclear)")
+            continue
         if not sid:
             problems += 1
             if keep_gone:
-                keep.add(block)  # a menu may just be covering the screen
+                keep.add(block)
             print(f"!  {name}  {i['agent']} in {cwd}: session not identified, will NOT be resumed")
             continue
         keep.add(block)
-        same = old.get(block, {}).get("session_id") == sid
+        same = known.get("session_id") == sid
         print(f"{'=' if same else '+'}  {name}  {i['agent']} {sid} in {cwd}")
         if not dry_run:
             write_record(block, i["agent"], sid, cwd)
