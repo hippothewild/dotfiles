@@ -12,6 +12,7 @@ is read once by the restored shell (rex_resume_agent in .zshrc).
 
 Usage:
     rex-agent-record.py codex             Codex SessionStart hook (event on stdin)
+    rex-agent-record.py resumed ID        `codex resume ID` starts in $REX_BLOCK (.zshrc)
     rex-agent-record.py claude            Claude SessionStart/SessionEnd hook
     rex-agent-record.py sync [--dry-run]  make the records match what runs now
                                           (optional: the hooks keep them current)
@@ -351,6 +352,12 @@ def sync(dry_run, keep_gone=False):
 def main(argv):
     if argv[:1] == ["sync"] and set(argv[1:]) <= {"--dry-run"}:
         return sync("--dry-run" in argv)
+    if argv[:1] == ["resumed"] and len(argv) == 2:
+        try:
+            write_record(os.environ["REX_BLOCK"], "codex", argv[1], os.getcwd())
+        except (OSError, KeyError) as e:
+            print(f"rex-agent-record: session not recorded: {e}", file=sys.stderr)
+        return 0  # never keep Codex from starting
     if argv in (["codex"], ["claude"], ["background"]):
         try:
             if argv == ["background"]:

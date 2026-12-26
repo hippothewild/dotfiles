@@ -97,7 +97,11 @@ rex_resume_agent() {
 }
 # Codex has no SessionEnd hook: drop the record when codex exits on its own.
 # A shutdown ends it with a signal, and then the record has to survive.
+# Its SessionStart hook only runs at the first prompt, so record a resumed
+# session here: otherwise a second restart before any prompt would lose it.
 codex() {
+  [[ $REX_BLOCK == block:* && $1 == resume && $2 =~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' ]] &&
+    "$HOME/dev/personal/dotfiles/claude/hooks/rex-agent-record.py" resumed "$2"
   command codex "$@"
   local rc=$? f=$HOME/.local/state/rex-agents/${REX_BLOCK#block:}.json
   (( rc == 0 )) && [[ $REX_BLOCK == block:* && -r $f ]] && grep -q '"agent": "codex"' "$f" && rm -f -- "$f"
